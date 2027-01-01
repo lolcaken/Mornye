@@ -7,7 +7,7 @@ permissions:
 jobs:
   device:
     if: github.repository == 'lolcaken/Mornye'
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 100
     env:
       MORNYE_DISCORD_SDK: '0'
@@ -21,7 +21,7 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE"
           test "$(git rev-parse HEAD^{tree})" = 371ef3ebb5db492af7bac9533947f372f1ae3181
-          sudo xcode-select -s /Applications/Xcode_27.1.app
+          sudo xcode-select -s /Applications/Xcode_26.6.app
           xcodebuild -version
           (cd rust_backend && rustup show)
       - name: Darwin source lifecycle tests
@@ -37,6 +37,33 @@ jobs:
           channel: stable
           flutter-version-file: .fvmrc
           cache: false
+      - name: Exclude both optional extension targets for the iOS 26 SDK
+        run: |
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          project = Path('ios/Runner.xcodeproj/project.pbxproj')
+          lines = project.read_text().splitlines(keepends=True)
+          # Omit the two embedding phases and target dependencies, and the
+          # iOS 27-only shared state file from the Runner build phases.
+          omit = {'A02700000000000000000024', 'F59500000000000000000024',
+                  'A02700000000000000000031', 'F59500000000000000000051',
+                  'A02700000000000000000011'}
+          kept = [line for line in lines if not (line.strip().endswith('*/,') and
+                  line.strip().split(' ')[0] in omit)]
+          assert len(lines) - len(kept) == 5
+          project.write_text(''.join(kept))
+          # Keep the bridge's existing missing-extension handler. Xcode 26
+          # cannot import NowPlaying even with runtime availability checks.
+          bridge = Path('ios/Runner/LinkNowPlayingBridge.swift')
+          source = bridge.read_text().replace('import NowPlaying\n', '')
+          prefix, rest = source.split('        let extensionURL = ', 1)
+          fallback = rest.split('        } else {\n', 1)[1].split('\n        }\n    }', 1)[0]
+          assert 'call.method == "supported" ? false : nil' in fallback
+          bridge.write_text(prefix + fallback + '\n    }\n\n' +
+                            source[source.index('    deinit'):source.index('@available(iOS 27.0')])
+          PYTHON
+          plutil -lint ios/Runner.xcodeproj/project.pbxproj
+          git diff --stat
       - name: Configure Flutter and CocoaPods
         run: |
           dart scripts/prepare_flutter_sdk.dart
@@ -55,7 +82,7 @@ jobs:
           xcodebuild -quiet -workspace Runner.xcworkspace -scheme Runner -configuration Release \
             -sdk iphoneos -destination 'generic/platform=iOS' -archivePath build/Runner.xcarchive archive \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM=""
-      - name: Audit device binary and package both variants
+      - name: Audit device binary and package without extensions
         run: |
           archive=ios/build/Runner.xcarchive
           app="$archive/Products/Applications/Runner.app"
@@ -65,8 +92,7 @@ jobs:
           plutil -lint "$app/Info.plist"
           test "$(plutil -extract CFBundleShortVersionString raw "$app/Info.plist")" = 5.6.7
           test "$(plutil -extract CFBundleVersion raw "$app/Info.plist")" = 187
-          for file in Runner Frameworks/App.framework/App Frameworks/Flutter.framework/Flutter \
-            PlugIns/PlayerWidget.appex/PlayerWidget Extensions/LinkNowPlaying.appex/LinkNowPlaying; do
+          for file in Runner Frameworks/App.framework/App Frameworks/Flutter.framework/Flutter; do
             lipo "$app/$file" -verify_arch arm64
             xcrun vtool -show-build "$app/$file" | grep -E 'platform IOS$'
           done
@@ -76,7 +102,6 @@ jobs:
           ditto "$app" out/Payload/Runner.app
           dart scripts/filter_native_assets.dart ios out/Payload/Runner.app/Frameworks/App.framework/flutter_assets
           cd out
-          zip -qry -9 Mornye-PR1327-ios-unsigned.ipa Payload
           rm -rf Payload/Runner.app/{PlugIns,Extensions}
           zip -qry -9 Mornye-PR1327-ios-no-extensions.ipa Payload
           for ipa in *.ipa; do unzip -tq "$ipa"; done
@@ -84,12 +109,6 @@ jobs:
           if grep -E '/(PlugIns|Extensions)/|[.]appex/' entries.txt; then exit 1; fi
           shasum -a 256 *.ipa | tee -a "$GITHUB_STEP_SUMMARY"
           wc -c *.ipa | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          archive: false
-          path: out/Mornye-PR1327-ios-unsigned.ipa
-          if-no-files-found: error
-          retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           archive: false
