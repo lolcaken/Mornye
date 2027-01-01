@@ -7,7 +7,7 @@ permissions:
 jobs:
   device:
     if: github.repository == 'lolcaken/Mornye'
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 100
     env:
       MORNYE_DISCORD_SDK: '0'
