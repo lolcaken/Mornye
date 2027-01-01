@@ -1,0 +1,98 @@
+name: PR 1327 unsigned iPhone test
+on:
+  push:
+    branches: [build/ios-spatial-audio-test]
+permissions:
+  contents: read
+jobs:
+  device:
+    if: github.repository == 'lolcaken/Mornye'
+    runs-on: xcode-27
+    timeout-minutes: 100
+    env:
+      MORNYE_DISCORD_SDK: '0'
+      SOURCE: 7e6ffb32224a4499e47b635c039172c3ca9edc6e
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 7e6ffb32224a4499e47b635c039172c3ca9edc6e
+          persist-credentials: false
+      - name: Verify source and select Xcode
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          test "$(git rev-parse HEAD^{tree})" = 371ef3ebb5db492af7bac9533947f372f1ae3181
+          sudo xcode-select -s /Applications/Xcode_27.1.app
+          xcodebuild -version
+          (cd rust_backend && rustup show)
+      - name: Darwin source lifecycle tests
+        working-directory: third_party/audioplayers_darwin
+        run: |
+          swiftc darwin/audioplayers_darwin/Sources/audioplayers_darwin/{WrappedMediaPlayer,Utils,AudioPlayerError,EqualizerAudioTap,EqualizerDSP,PitchShifter,SongMixer,SongPartsEngine}.swift \
+            tests/SourceLifecycleTests.swift -o "$RUNNER_TEMP/lifecycle"
+          "$RUNNER_TEMP/lifecycle"
+      - name: Build Rust XCFramework
+        run: bash scripts/build_ios.sh
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc
+        with:
+          channel: stable
+          flutter-version-file: .fvmrc
+          cache: false
+      - name: Configure Flutter and CocoaPods
+        run: |
+          dart scripts/prepare_flutter_sdk.dart
+          flutter precache --ios
+          flutter pub get
+          dart scripts/gen_l10n.dart
+          (cd ios && pod install)
+          flutter test --no-pub test/spatial_audio_deck_test.dart
+      - name: Archive unsigned device release
+        run: |
+          git diff --exit-code HEAD -- lib/services/music_playback_deck.dart third_party/audioplayers_darwin/darwin
+          flutter build ios --release --no-codesign --config-only --target lib/main.dart \
+            --obfuscate --split-debug-info=build/symbols/ios \
+            --dart-define=MORNYE_MOBILE=true --dart-define="GIT_COMMIT=$(git rev-parse --short=8 HEAD)"
+          cd ios
+          xcodebuild -quiet -workspace Runner.xcworkspace -scheme Runner -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -archivePath build/Runner.xcarchive archive \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM=""
+      - name: Audit device binary and package both variants
+        run: |
+          archive=ios/build/Runner.xcarchive
+          app="$archive/Products/Applications/Runner.app"
+          python3 -m unittest discover -s scripts -p 'test_check_backend_ios.py'
+          python3 scripts/check_backend_ios.py "$app" --dsym "$archive/dSYMs/Runner.app.dSYM" \
+            --backend rust --archs arm64 --platform ios --release
+          plutil -lint "$app/Info.plist"
+          test "$(plutil -extract CFBundleShortVersionString raw "$app/Info.plist")" = 5.6.7
+          test "$(plutil -extract CFBundleVersion raw "$app/Info.plist")" = 187
+          for file in Runner Frameworks/App.framework/App Frameworks/Flutter.framework/Flutter \
+            PlugIns/PlayerWidget.appex/PlayerWidget Extensions/LinkNowPlaying.appex/LinkNowPlaying; do
+            lipo "$app/$file" -verify_arch arm64
+            xcrun vtool -show-build "$app/$file" | grep -E 'platform IOS$'
+          done
+          otool -L "$app/Runner"
+          if find "$app" -type f \( -iname '*.p12' -o -iname '*.mobileprovision' -o -iname '*.pem' -o -name '.env' -o -name '*.key' \) | grep .; then exit 1; fi
+          mkdir -p out/Payload
+          ditto "$app" out/Payload/Runner.app
+          dart scripts/filter_native_assets.dart ios out/Payload/Runner.app/Frameworks/App.framework/flutter_assets
+          cd out
+          zip -qry -9 Mornye-PR1327-ios-unsigned.ipa Payload
+          rm -rf Payload/Runner.app/{PlugIns,Extensions}
+          zip -qry -9 Mornye-PR1327-ios-no-extensions.ipa Payload
+          for ipa in *.ipa; do unzip -tq "$ipa"; done
+          unzip -Z1 Mornye-PR1327-ios-no-extensions.ipa > entries.txt
+          if grep -E '/(PlugIns|Extensions)/|[.]appex/' entries.txt; then exit 1; fi
+          shasum -a 256 *.ipa | tee -a "$GITHUB_STEP_SUMMARY"
+          wc -c *.ipa | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          archive: false
+          path: out/Mornye-PR1327-ios-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          archive: false
+          path: out/Mornye-PR1327-ios-no-extensions.ipa
+          if-no-files-found: error
+          retention-days: 7
